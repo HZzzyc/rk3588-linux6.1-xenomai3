@@ -1,0 +1,400 @@
+--- a/drivers/xenomai/net/stack/packet/af_packet.c	2026-11-22 10:41:15.033053652 +0800
++++ b/drivers/xenomai/net/stack/packet/af_packet.c	2026-11-22 10:46:13.143452541 +0800
+@@ -28,6 +28,7 @@
+ #ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
+ #include <linux/ktime.h>
+ #include <linux/moduleparam.h>
++#include <linux/string.h>
+ #endif
+ 
+ #include <rtnet_iovec.h>
+@@ -41,6 +42,78 @@
+ static bool e81_enable;
+ static unsigned int e81_release;
+ static atomic_t e81_hits = ATOMIC_INIT(0);
++static atomic64_t e81_next_skb_id = ATOMIC64_INIT(0);
++static atomic_t e81_track_errors = ATOMIC_INIT(0);
++static DEFINE_RTDM_LOCK(e81_track_lock);
++
++#define E81_TRACK_SLOTS 1024
++static struct {
++	struct rtskb *skb;
++	u64 id;
++} e81_track[E81_TRACK_SLOTS];
++
++static u64 e81_track_ensure(struct rtskb *skb, const char *event)
++{
++	rtdm_lockctx_t context;
++	u64 id = 0;
++	int i, free_slot = -1;
++
++	rtdm_lock_get_irqsave(&e81_track_lock, context);
++	for (i = 0; i < E81_TRACK_SLOTS; i++) {
++		if (e81_track[i].skb == skb) {
++			id = e81_track[i].id;
++			if (!strcmp(event, "alloc_from_pool"))
++				atomic_inc(&e81_track_errors);
++			break;
++		}
++		if (!e81_track[i].skb && free_slot < 0)
++			free_slot = i;
++	}
++	if (!id && free_slot >= 0) {
++		id = atomic64_inc_return(&e81_next_skb_id);
++		e81_track[free_slot].skb = skb;
++		e81_track[free_slot].id = id;
++	}
++	rtdm_lock_put_irqrestore(&e81_track_lock, context);
++	if (!id)
++		atomic_inc(&e81_track_errors);
++	pr_info("E81 skb id=%llu ptr=%p event=%s cpu=%d\n",
++		(unsigned long long)id, skb, event, raw_smp_processor_id());
++	return id;
++}
++
++static void e81_track_event(struct rtskb *skb, const char *event, bool terminal)
++{
++	rtdm_lockctx_t context;
++	u64 id = 0;
++	int i;
++
++	rtdm_lock_get_irqsave(&e81_track_lock, context);
++	for (i = 0; i < E81_TRACK_SLOTS; i++) {
++		if (e81_track[i].skb == skb) {
++			id = e81_track[i].id;
++			if (terminal)
++				e81_track[i].skb = NULL;
++			break;
++		}
++	}
++	rtdm_lock_put_irqrestore(&e81_track_lock, context);
++	if (!id)
++		atomic_inc(&e81_track_errors);
++	pr_info("E81 skb id=%llu ptr=%p event=%s cpu=%d\n",
++		(unsigned long long)id, skb, event, raw_smp_processor_id());
++}
++
++static int e81_track_errors_get(char *buffer, const struct kernel_param *param)
++{
++	return scnprintf(buffer, PAGE_SIZE, "%d\n",
++		atomic_read(&e81_track_errors));
++}
++
++static const struct kernel_param_ops e81_track_errors_ops = {
++	.get = e81_track_errors_get,
++};
++module_param_cb(e81_track_errors, &e81_track_errors_ops, NULL, 0400);
+ 
+ module_param_named(e81_enable, e81_enable, bool, 0600);
+ module_param_named(e81_release, e81_release, uint, 0600);
+@@ -55,44 +128,135 @@
+ };
+ module_param_cb(e81_hits, &e81_hits_ops, NULL, 0400);
+ 
+-static void e81_callback_barrier(struct rtsocket *sock)
++/*
++ * E8.1.1: the e81_flush hook was removed. rtdm_device_flush_fds() is not
++ * exported by the Cobalt core, so rtpacket.ko failed modpost with it
++ * (logs/e811-02-modules-build-uncompiled-1010-source.log). Flush coverage
++ * stays NOT-RUN in this stage instead of changing the RTDM core exports.
++ */
++
++/*
++ * Barrier bookkeeping. inflight counts callbacks currently parked in the
++ * barrier, exits counts callbacks that left it (any reason), timeouts and
++ * interrupts count non-RELEASED exits, skipped counts callbacks that could
++ * not park because they were not running in a Cobalt primary task.
++ */
++static atomic_t e81_inflight = ATOMIC_INIT(0);
++static atomic_t e81_exits = ATOMIC_INIT(0);
++static atomic_t e81_timeouts = ATOMIC_INIT(0);
++static atomic_t e81_skipped = ATOMIC_INIT(0);
++
++static int e81_atomic_get(char *buffer, const struct kernel_param *param)
+ {
+-	u64 deadline;
++	return scnprintf(buffer, PAGE_SIZE, "%d\n",
++			 atomic_read((atomic_t *)param->arg));
++}
++
++static const struct kernel_param_ops e81_atomic_ops = {
++	.get = e81_atomic_get,
++};
++module_param_cb(e81_inflight, &e81_atomic_ops, &e81_inflight, 0400);
++module_param_cb(e81_exits, &e81_atomic_ops, &e81_exits, 0400);
++module_param_cb(e81_timeouts, &e81_atomic_ops, &e81_timeouts, 0400);
++module_param_cb(e81_skipped, &e81_atomic_ops, &e81_skipped, 0400);
++
++/*
++ * Kernel-side safety net only; the controller must release long before.
++ * Must stay below CONFIG_XENO_OPT_WATCHDOG_TIMEOUT (4 s here) even though
++ * the wait below sleeps and therefore does not keep the CPU in primary
++ * mode. Any TIMEOUT exit is a test FAIL, never a pass.
++ */
++#define E81_BARRIER_DEADLINE_NS 2000000000ULL
++#define E81_BARRIER_POLL_NS 1000000ULL
++
++/* Free buffers in an rtskb pool; diagnostic only, O(pool size). */
++static unsigned int e81_pool_free(struct rtskb_pool *pool)
++{
++	rtdm_lockctx_t context;
++	struct rtskb *skb;
++	unsigned int count = 0;
++
++	rtdm_lock_get_irqsave(&pool->queue.lock, context);
++	for (skb = pool->queue.first; skb; skb = skb->next)
++		count++;
++	rtdm_lock_put_irqrestore(&pool->queue.lock, context);
++	return count;
++}
++
++static int e81_callback_barrier(struct rtsocket *sock, struct rtskb *skb)
++{
++	nanosecs_abs_t deadline;
+ 	unsigned int release;
+-	int hit;
++	int hit, ret = 0;
+ 	const char *reason;
+ 
+ 	if (!READ_ONCE(e81_enable))
+-		return;
++		return 0;
+ 
+-	/* dispatch has already locked this FD and dropped rt_packets_lock. */
+-	release = READ_ONCE(e81_release);
+-	deadline = ktime_get_mono_fast_ns() + 15000000000ULL;
++	/*
++	 * dispatch has already locked this FD and dropped rt_packets_lock;
++	 * no spinlock is held and IRQs are enabled here. Sleeping is only
++	 * legal from a Cobalt thread running in primary mode (RTloopback:
++	 * the sender's own thread; real NIC: the rtnet-stack task).
++	 */
+ 	hit = atomic_inc_return(&e81_hits);
+-	pr_info("E81 barrier_hit=%d fd=%d release=%u\n", hit,
+-		rtdm_fd_ufd(rt_socket_fd(sock)), release);
++	if (!rtdm_in_rt_context() || xnsched_interrupt_p() ||
++	    rtdm_task_current() == NULL) {
++		atomic_inc(&e81_skipped);
++		atomic_inc(&e81_exits);
++		pr_err("E81 barrier_exit=%d reason=SKIPPED_CONTEXT cpu=%d\n",
++		       hit, raw_smp_processor_id());
++		return hit;
++	}
++
++	release = READ_ONCE(e81_release);
++	deadline = rtdm_clock_read_monotonic() + E81_BARRIER_DEADLINE_NS;
++	atomic_inc(&e81_inflight);
++	pr_info("E81 barrier_hit=%d fd=%d cpu=%d release=%u owner=%s devpool_free=%u sockpool_free=%u\n",
++		hit, rtdm_fd_ufd(rt_socket_fd(sock)), raw_smp_processor_id(),
++		release,
++		skb->pool == &skb->rtdev->dev_pool ? "dev_pool" :
++		skb->pool == &sock->skb_pool ? "sock_pool" : "other",
++		e81_pool_free(&skb->rtdev->dev_pool),
++		e81_pool_free(&sock->skb_pool));
++	/* Bounded sleeping poll: the CPU returns to Linux between polls. */
+ 	while (READ_ONCE(e81_enable) &&
+-	       READ_ONCE(e81_release) == release) {
+-		if (ktime_get_mono_fast_ns() >= deadline) {
++	       READ_ONCE(e81_release) == release &&
++	       rtdm_clock_read_monotonic() < deadline) {
++		ret = rtdm_task_sleep(E81_BARRIER_POLL_NS);
++		if (ret)
+ 			break;
+-		}
+-		cpu_relax();
+ 	}
+ 	if (!READ_ONCE(e81_enable))
+ 		reason = "DISABLED";
+ 	else if (READ_ONCE(e81_release) != release)
+ 		reason = "RELEASED";
++	else if (ret)
++		reason = "INTERRUPTED";
+ 	else
+ 		reason = "TIMEOUT";
+-	if (reason[0] == 'T')
+-		pr_err("E81 barrier_exit=%d reason=%s seq=%u\n", hit,
+-		       reason, READ_ONCE(e81_release));
++	if (reason[0] == 'T' || reason[0] == 'I')
++		atomic_inc(&e81_timeouts);
++	atomic_dec(&e81_inflight);
++	atomic_inc(&e81_exits);
++	if (reason[0] == 'T' || reason[0] == 'I')
++		pr_err("E81 barrier_exit=%d reason=%s ret=%d cpu=%d seq=%u\n",
++		       hit, reason, ret, raw_smp_processor_id(),
++		       READ_ONCE(e81_release));
+ 	else
+-		pr_info("E81 barrier_exit=%d reason=%s seq=%u\n", hit,
+-			reason, READ_ONCE(e81_release));
++		pr_info("E81 barrier_exit=%d reason=%s cpu=%d seq=%u\n", hit,
++			reason, raw_smp_processor_id(), READ_ONCE(e81_release));
++	return hit;
+ }
+ #else
+-static inline void e81_callback_barrier(struct rtsocket *sock) { }
++static inline int e81_callback_barrier(struct rtsocket *sock,
++				       struct rtskb *skb) { return 0; }
++static inline u64 e81_track_ensure(struct rtskb *skb, const char *event)
++{
++	return 0;
++}
++static inline void e81_track_event(struct rtskb *skb, const char *event,
++				   bool terminal) { }
+ #endif
+ 
+ /***
+@@ -106,14 +270,22 @@
+ 	void (*callback_func)(struct rtdm_fd *, void *);
+ 	void *callback_arg;
+ 	rtdm_lockctx_t context;
++	int e81_hit;
++	u64 e81_skb_id;
++
++	e81_skb_id = e81_track_ensure(skb, "callback_enter");
+ 
+ 	trace_cobalt_rtnet_socket(rt_socket_fd(sock),
+ 				  rtdm_fd_ufd(rt_socket_fd(sock)), 7, 0);
+-	e81_callback_barrier(sock);
++	e81_hit = e81_callback_barrier(sock, skb);
+ 
+ 	if (unlikely((ifindex != 0) && (ifindex != skb->rtdev->ifindex))) {
+ #ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
+-		pr_info("E81 callback_exit fd=%d reason=IFINDEX\n",
++		e81_track_event(skb, "dispatch_handoff", true);
++#endif
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++		pr_info("E81 callback_exit hit=%d id=%llu fd=%d reason=IFINDEX\n",
++			e81_hit, (unsigned long long)e81_skb_id,
+ 			rtdm_fd_ufd(rt_socket_fd(sock)));
+ #endif
+ 		return -EUNATCH;
+@@ -124,23 +296,31 @@
+ 		struct rtskb *clone_skb = rtskb_clone(skb, &sock->skb_pool);
+ 		if (clone_skb == NULL)
+ 			goto out;
++		e81_track_event(skb, "dispatch_handoff", true);
+ 		skb = clone_skb;
++		e81_skb_id = e81_track_ensure(skb, "clone");
+ 	} else
+ #endif /* CONFIG_XENO_DRIVERS_NET_ETH_P_ALL */
+ 		if (unlikely(rtskb_acquire(skb, &sock->skb_pool) < 0)) {
++			e81_track_event(skb, "drop_pool_exhausted", false);
++			e81_track_event(skb, "free_to_pool", true);
+ 		kfree_rtskb(skb);
+ 		goto out;
+ 	}
++	e81_track_event(skb, "pool_acquire", false);
+ 
+ 	rtdm_lock_get_irqsave(&sock->param_lock, context);
+ 	if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
+ 		rtdm_lock_put_irqrestore(&sock->param_lock, context);
+ 		trace_cobalt_rtnet_socket(rt_socket_fd(sock),
+ 					  rtdm_fd_ufd(rt_socket_fd(sock)), 8, 0);
++		e81_track_event(skb, "drop_closing", false);
++		e81_track_event(skb, "free_to_pool", true);
+ 		kfree_rtskb(skb);
+ 		goto out;
+ 	}
+ 	rtskb_queue_tail(&sock->incoming, skb);
++	e81_track_event(skb, "enqueue", false);
+ 	trace_cobalt_rtnet_socket(rt_socket_fd(sock),
+ 				  rtdm_fd_ufd(rt_socket_fd(sock)), 9, 0);
+ 	callback_func = sock->callback_func;
+@@ -153,8 +333,10 @@
+ 
+ out:
+ #ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
+-	pr_info("E81 callback_exit fd=%d\n",
+-		rtdm_fd_ufd(rt_socket_fd(sock)));
++	pr_info("E81 callback_exit hit=%d id=%llu fd=%d cpu=%d\n",
++		e81_hit, (unsigned long long)e81_skb_id,
++		rtdm_fd_ufd(rt_socket_fd(sock)),
++		raw_smp_processor_id());
+ #endif
+ 	return 0;
+ }
+@@ -344,6 +526,8 @@
+ 
+ 	/* free packets in incoming queue */
+ 	while ((del = rtskb_dequeue(&sock->incoming)) != NULL) {
++		e81_track_event(del, "purge", false);
++		e81_track_event(del, "free_to_pool", true);
+ 		kfree_rtskb(del);
+ 		purged++;
+ 	}
+@@ -477,6 +661,7 @@
+ 
+ 	rtskb = rtskb_dequeue_chain(&sock->incoming);
+ 	RTNET_ASSERT(rtskb != NULL, return -EFAULT;);
++	e81_track_event(rtskb, "dequeue", false);
+ 
+ 	/* copy the address if required. */
+ 	if (msg->msg_name) {
+@@ -525,14 +710,19 @@
+ 				      copy_len);
+ out:
+ 	if ((msg_flags & MSG_PEEK) == 0) {
++		e81_track_event(rtskb, "free_to_pool", true);
+ 		kfree_rtskb(rtskb);
+ 	} else {
++		e81_track_event(rtskb, "peek_borrow", false);
+ 		rtdm_lock_get_irqsave(&sock->param_lock, context);
+ 		if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
+ 			rtdm_lock_put_irqrestore(&sock->param_lock, context);
++			e81_track_event(rtskb, "drop_closing_peek", false);
++			e81_track_event(rtskb, "free_to_pool", true);
+ 			kfree_rtskb(rtskb);
+ 		} else {
+ 			rtskb_queue_head(&sock->incoming, rtskb);
++			e81_track_event(rtskb, "peek_requeue", false);
+ 			rtdm_lock_put_irqrestore(&sock->param_lock, context);
+ 			rtdm_sem_up(&sock->pending_sem);
+ 		}
+@@ -616,8 +806,14 @@
+ 	rtskb = alloc_rtskb(rtdev->hard_header_len + len, &sock->skb_pool);
+ 	if (rtskb == NULL) {
+ 		ret = -ENOBUFS;
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++		pr_info("E81 send_enobufs source=socket_pool sockpool_free=%u cpu=%d\n",
++			e81_pool_free(&sock->skb_pool),
++			raw_smp_processor_id());
++#endif
+ 		goto out;
+ 	}
++	e81_track_ensure(rtskb, "alloc_from_pool");
+ 
+ 	/* If an RTmac discipline is active, this becomes a pure sanity check to
+        avoid writing beyond rtskb boundaries. The hard check is then performed
+@@ -662,6 +858,24 @@
+ 	if ((rtdev->flags & IFF_UP) != 0) {
+ 		if ((ret = rtdev_xmit(rtskb)) == 0)
+ 			ret = len;
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++		else {
++			/*
++			 * rtdev_xmit() freed rtskb on every error path. For
++			 * RTloopback -ENOBUFS can only come from the
++			 * rtskb_acquire(&rtdev->dev_pool) compensation step:
++			 * no carrier gives -EAGAIN and rt_loopback_xmit()
++			 * always returns 0. Pointer is compared, not used.
++			 */
++			e81_track_event(rtskb, "xmit_error_freed_by_rtdev",
++					true);
++			pr_info("E81 xmit_error ret=%zd dev=%s devpool_free=%u sockpool_free=%u cpu=%d\n",
++				ret, rtdev->name,
++				e81_pool_free(&rtdev->dev_pool),
++				e81_pool_free(&sock->skb_pool),
++				raw_smp_processor_id());
++		}
++#endif
+ 	} else {
+ 		ret = -ENETDOWN;
+ 		goto err;
+@@ -674,6 +888,8 @@
+ 
+ 	return ret;
+ err:
++	e81_track_event(rtskb, "drop_send_error", false);
++	e81_track_event(rtskb, "free_to_pool", true);
+ 	kfree_rtskb(rtskb);
+ 	goto out;
+ }

@@ -1,0 +1,43 @@
+--- a/drivers/xenomai/net/stack/packet/af_packet.c
++++ b/drivers/xenomai/net/stack/packet/af_packet.c
+@@ -44,6 +44,9 @@
+ 	void *callback_arg;
+ 	rtdm_lockctx_t context;
+ 
++	trace_cobalt_rtnet_socket(rt_socket_fd(sock),
++				  rtdm_fd_ufd(rt_socket_fd(sock)), 7, 0);
++
+ 	if (unlikely((ifindex != 0) && (ifindex != skb->rtdev->ifindex)))
+ 		return -EUNATCH;
+ 
+@@ -63,10 +66,14 @@
+ 	rtdm_lock_get_irqsave(&sock->param_lock, context);
+ 	if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
+ 		rtdm_lock_put_irqrestore(&sock->param_lock, context);
++		trace_cobalt_rtnet_socket(rt_socket_fd(sock),
++					  rtdm_fd_ufd(rt_socket_fd(sock)), 8, 0);
+ 		kfree_rtskb(skb);
+ 		goto out;
+ 	}
+ 	rtskb_queue_tail(&sock->incoming, skb);
++	trace_cobalt_rtnet_socket(rt_socket_fd(sock),
++				  rtdm_fd_ufd(rt_socket_fd(sock)), 9, 0);
+ 	callback_func = sock->callback_func;
+ 	callback_arg = sock->callback_arg;
+ 	rtdm_lock_put_irqrestore(&sock->param_lock, context);
+@@ -87,6 +94,7 @@
+ 
+ 	if (rtdm_fd_lock(fd) < 0)
+ 		return false;
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 6, 0);
+ 
+ 	return true;
+ }
+@@ -97,6 +105,7 @@
+ 		container_of(pt, struct rtsocket, prot.packet.packet_type);
+ 	struct rtdm_fd *fd = rtdm_private_to_fd(sock);
+ 
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 10, 0);
+ 	rtdm_fd_unlock(fd);
+ }
+ 

@@ -1,0 +1,7 @@
+# Verified Xenomai 3.2.9 userspace build configuration (Cobalt / SMP / AArch64)
+# Upstream source tag: v3.2.9
+--build=x86_64-pc-linux-gnu
+--host=aarch64-linux-gnu
+--with-core=cobalt
+--enable-smp
+--prefix=/usr/xenomai

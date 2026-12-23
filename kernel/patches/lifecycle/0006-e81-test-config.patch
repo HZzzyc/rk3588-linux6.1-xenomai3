@@ -1,0 +1,14 @@
+--- a/drivers/xenomai/net/stack/packet/Kconfig
++++ b/drivers/xenomai/net/stack/packet/Kconfig
+@@ -12,3 +12,11 @@
+ 
+     Examples like raw-ethernet or netshm make use of this support. See
+     also Linux man page packet(7).
++
++config XENO_DRIVERS_NET_RTPACKET_E81_TEST
++    bool "E8.1 RTpacket callback barrier (QEMU test only)"
++    depends on XENO_DRIVERS_NET_RTPACKET && DEBUG_KERNEL
++    default n
++    help
++      Add a bounded callback barrier for isolated E8.1 QEMU tests.
++      Leave disabled in production configurations.

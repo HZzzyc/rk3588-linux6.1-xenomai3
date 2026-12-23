@@ -1,0 +1,187 @@
+--- a/drivers/xenomai/net/stack/packet/af_packet.c
++++ b/drivers/xenomai/net/stack/packet/af_packet.c
+@@ -60,13 +60,17 @@
+ 		goto out;
+ 	}
+ 
+-	rtskb_queue_tail(&sock->incoming, skb);
+-	rtdm_sem_up(&sock->pending_sem);
+-
+ 	rtdm_lock_get_irqsave(&sock->param_lock, context);
++	if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
++		rtdm_lock_put_irqrestore(&sock->param_lock, context);
++		kfree_rtskb(skb);
++		goto out;
++	}
++	rtskb_queue_tail(&sock->incoming, skb);
+ 	callback_func = sock->callback_func;
+ 	callback_arg = sock->callback_arg;
+ 	rtdm_lock_put_irqrestore(&sock->param_lock, context);
++	rtdm_sem_up(&sock->pending_sem);
+ 
+ 	if (callback_func)
+ 		callback_func(rt_socket_fd(sock), callback_arg);
+@@ -122,6 +126,10 @@
+ 		(sll->sll_protocol != 0) ? sll->sll_protocol : sock->protocol;
+ 
+ 	rtdm_lock_get_irqsave(&sock->param_lock, context);
++	if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
++		rtdm_lock_put_irqrestore(&sock->param_lock, context);
++		return -EBADF;
++	}
+ 
+ 	/* release existing binding */
+ 	if (pt->type != 0)
+@@ -237,7 +245,9 @@
+ 	struct rtpacket_type *pt = &sock->prot.packet.packet_type;
+ 	struct rtskb *del;
+ 	rtdm_lockctx_t context;
++	int purged = 0;
+ 
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 3, 0);
+ 	rtdm_lock_get_irqsave(&sock->param_lock, context);
+ 
+ 	if (pt->type != 0) {
+@@ -250,11 +260,37 @@
+ 	/* free packets in incoming queue */
+ 	while ((del = rtskb_dequeue(&sock->incoming)) != NULL) {
+ 		kfree_rtskb(del);
++		purged++;
+ 	}
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 4, purged);
+ 
+ 	rt_socket_cleanup(fd);
+ }
+ 
++static void rt_packet_close_notify(struct rtdm_fd *fd)
++{
++	struct rtsocket *sock = rtdm_fd_to_private(fd);
++	struct rtpacket_type *pt = &sock->prot.packet.packet_type;
++	rtdm_lockctx_t context;
++	int waiters, i;
++
++	rtdm_lock_get_irqsave(&sock->param_lock, context);
++	if (test_and_set_bit(RT_SOCKET_CLOSING, &sock->flags)) {
++		rtdm_lock_put_irqrestore(&sock->param_lock, context);
++		return;
++	}
++	if (pt->type != 0) {
++		rtdev_remove_pack(pt);
++		pt->type = 0;
++	}
++	waiters = atomic_read(&sock->recv_waiters);
++	rtdm_lock_put_irqrestore(&sock->param_lock, context);
++
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 5, waiters);
++	for (i = 0; i < waiters; i++)
++		rtdm_sem_up(&sock->pending_sem);
++}
++
+ /***
+  *  rt_packet_ioctl
+  */
+@@ -306,6 +342,7 @@
+ 	nanosecs_rel_t timeout = sock->timeout;
+ 	socklen_t namelen;
+ 	struct iovec iov_fast[RTDM_IOV_FASTMAX], *iov;
++	rtdm_lockctx_t context;
+ 
+ 	if (msg->msg_iovlen < 0)
+ 		return -EINVAL;
+@@ -316,12 +353,31 @@
+ 	ret = rtdm_get_iovec(fd, &iov, msg, iov_fast);
+ 	if (ret)
+ 		return ret;
+-
+ 	/* non-blocking receive? */
+ 	if (msg_flags & MSG_DONTWAIT)
+ 		timeout = -1;
+ 
++	atomic_inc(&sock->recv_waiters);
++	rtdm_lock_get_irqsave(&sock->param_lock, context);
++	if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
++		rtdm_lock_put_irqrestore(&sock->param_lock, context);
++		atomic_dec(&sock->recv_waiters);
++		rtdm_drop_iovec(iov, iov_fast);
++		return -EBADF;
++	}
++	rtdm_lock_put_irqrestore(&sock->param_lock, context);
++
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 1, timeout);
+ 	ret = rtdm_sem_timeddown(&sock->pending_sem, timeout, NULL);
++	atomic_dec(&sock->recv_waiters);
++	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 2, ret);
++	rtdm_lock_get_irqsave(&sock->param_lock, context);
++	if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
++		rtdm_lock_put_irqrestore(&sock->param_lock, context);
++		rtdm_drop_iovec(iov, iov_fast);
++		return -EBADF;
++	}
++	rtdm_lock_put_irqrestore(&sock->param_lock, context);
+ 	if (unlikely(ret < 0))
+ 		switch (ret) {
+ 		default:
+@@ -386,8 +442,15 @@
+ 	if ((msg_flags & MSG_PEEK) == 0) {
+ 		kfree_rtskb(rtskb);
+ 	} else {
+-		rtskb_queue_head(&sock->incoming, rtskb);
+-		rtdm_sem_up(&sock->pending_sem);
++		rtdm_lock_get_irqsave(&sock->param_lock, context);
++		if (test_bit(RT_SOCKET_CLOSING, &sock->flags)) {
++			rtdm_lock_put_irqrestore(&sock->param_lock, context);
++			kfree_rtskb(rtskb);
++		} else {
++			rtskb_queue_head(&sock->incoming, rtskb);
++			rtdm_lock_put_irqrestore(&sock->param_lock, context);
++			rtdm_sem_up(&sock->pending_sem);
++		}
+ 	}
+ 
+ 	rtdm_drop_iovec(iov, iov_fast);
+@@ -546,6 +609,7 @@
+     .ops = {
+ 	.socket =       rt_packet_socket,
+ 	.close =        rt_packet_close,
++	.close_notify = rt_packet_close_notify,
+ 	.ioctl_rt =     rt_packet_ioctl,
+ 	.ioctl_nrt =    rt_packet_ioctl,
+ 	.recvmsg_rt =   rt_packet_recvmsg,
+@@ -574,6 +638,7 @@
+     .ops = {
+ 	.socket =       rt_packet_socket,
+ 	.close =        rt_packet_close,
++	.close_notify = rt_packet_close_notify,
+ 	.ioctl_rt =     rt_packet_ioctl,
+ 	.ioctl_nrt =    rt_packet_ioctl,
+ 	.recvmsg_rt =   rt_packet_recvmsg,
+--- a/drivers/xenomai/net/stack/socket.c
++++ b/drivers/xenomai/net/stack/socket.c
+@@ -83,6 +83,7 @@
+ 
+ 	rtdm_lock_init(&sock->param_lock);
+ 	rtdm_sem_init(&sock->pending_sem, 0);
++	atomic_set(&sock->recv_waiters, 0);
+ 
+ 	pool_size = rt_bare_socket_init(fd, protocol,
+ 					RTSKB_PRIO_VALUE(SOCK_DEF_PRIO,
+--- a/drivers/xenomai/net/stack/include/rtnet_socket.h
++++ b/drivers/xenomai/net/stack/include/rtnet_socket.h
+@@ -33,6 +33,9 @@
+ #include <rtdev.h>
+ #include <rtdm/net.h>
+ #include <rtdm/driver.h>
++#include <linux/atomic.h>
++
++#define RT_SOCKET_CLOSING 1
+ #include <stack_mgr.h>
+ 
+ struct rtsocket {
+@@ -50,6 +53,7 @@
+ 	nanosecs_rel_t timeout; /* receive timeout, 0 for infinite */
+ 
+ 	rtdm_sem_t pending_sem;
++	atomic_t recv_waiters;
+ 
+ 	void (*callback_func)(struct rtdm_fd *, void *arg);
+ 	void *callback_arg;

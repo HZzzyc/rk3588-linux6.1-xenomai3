@@ -1,0 +1,739 @@
+--- a/tests/e81-extended.c
++++ b/tests/e81-extended.c
+@@ -1,3 +1,22 @@
++/*
++ * E8.1.1 extended RTpacket callback tests (QEMU/RTloopback only).
++ *
++ * Exit codes:
++ *   0   PASS        (multi: two callbacks parked concurrently, close
++ *                    issued while both held, released and drained)
++ *   40  ARCH_LIMIT  (multi: the second callback could not enter the
++ *                    barrier because the first one holds a serializing
++ *                    resource; reported, not a lifecycle PASS)
++ *   41  NOT_RUN     (flush: hook removed, see af_packet.c)
++ *   13  INCONCLUSIVE first callback never reached the barrier
++ *   other           FAIL
++ *
++ * The controller never waits for a fixed hit count without also watching
++ * every sender: a sender that returns before parking ends the wait. All
++ * waits use one CLOCK_MONOTONIC budget that ends before the kernel-side
++ * barrier deadline (2 s), so a kernel TIMEOUT exit means the controller
++ * was starved and is reported as FAIL.
++ */
+ #define _GNU_SOURCE
+ #include <arpa/inet.h>
+ #include <errno.h>
+@@ -6,6 +25,7 @@
+ #include <pthread.h>
+ #include <sched.h>
+ #include <stdatomic.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -17,11 +37,35 @@
+ #include <rtdm/rtdm.h>
+ 
+ #define PARAM_DIR "/sys/module/rtpacket/parameters/"
++#define NS_PER_MS 1000000LL
++/* Controller budget before release; kernel barrier deadline is 2000 ms. */
++#define HOLD_BUDGET_MS 1500
++/* Drain wait after release; must exceed the kernel deadline. */
++#define DRAIN_BUDGET_MS 3000
++
++#define EXIT_ARCH_LIMIT 40
++#define EXIT_NOT_RUN 41
+ 
+ static int packet_fd;
+-static atomic_int control_done;
+ static atomic_int affinity_error;
+-static int sends[2], control_result;
++static atomic_int sender_done[2];
++static int sends[2], close_result = -1;
++static atomic_int close_done;
++
++static int64_t now_ns(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void pause_ms(int ms)
++{
++	struct timespec delay = { .tv_nsec = ms * NS_PER_MS };
++
++	nanosleep(&delay, NULL);
++}
+ 
+ static int set_cpu(int cpu)
+ {
+@@ -85,8 +129,10 @@
+ 
+ 	if (fd < 0)
+ 		return fd;
+-	if (rt_dev_bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++	if (rt_dev_bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++		rt_dev_close(fd);
+ 		return -1;
++	}
+ 	return fd;
+ }
+ 
+@@ -114,40 +160,42 @@
+ 	int id = (int)(long)arg;
+ 
+ 	if (set_cpu(id + 1))
+-		return NULL;
+-	sends[id] = send_frame(packet_fd);
+-	dprintf(1, "E81X sender=%d done result=%d\n", id, sends[id]);
++		sends[id] = -EINVAL;
++	else
++		sends[id] = send_frame(packet_fd);
++	dprintf(1, "E81X sender=%d done result=%d t_ms=%lld\n", id, sends[id],
++		(long long)(now_ns() / NS_PER_MS));
++	atomic_store_explicit(&sender_done[id], 1, memory_order_release);
+ 	return NULL;
+ }
+ 
+-static void *closer(void *arg)
++static void *closer(void *unused)
+ {
+-	int flush = (int)(long)arg;
+-
+-	if (set_cpu(3))
+-		return NULL;
+-	dprintf(1, "E81X %s_begin\n", flush ? "flush" : "close");
+-	if (flush)
+-		control_result = param_write("e81_flush", 1);
+-	else
+-		control_result = rt_dev_close(packet_fd);
+-	dprintf(1, "E81X %s_done result=%d\n",
+-		flush ? "flush" : "close", control_result);
+-	atomic_store_explicit(&control_done, 1, memory_order_release);
++	(void)unused;
++	if (!set_cpu(3)) {
++		dprintf(1, "E81X close_begin\n");
++		close_result = rt_dev_close(packet_fd);
++	}
++	dprintf(1, "E81X close_done result=%d\n", close_result);
++	atomic_store_explicit(&close_done, 1, memory_order_release);
+ 	return NULL;
+ }
+ 
+-static int wait_trace_event(const char *name)
++static int done(int id)
++{
++	return atomic_load_explicit(&sender_done[id], memory_order_acquire);
++}
++
++/* Returns 0 when @name was seen before @deadline, -ETIMEDOUT otherwise. */
++static int wait_trace_event(const char *name, int64_t deadline)
+ {
+ 	char buffer[4096];
+-	struct timespec delay = { .tv_nsec = 10000000 };
+ 	int fd = open("/sys/kernel/debug/tracing/trace_pipe",
+ 		      O_RDONLY | O_NONBLOCK);
+-	int i;
+ 
+ 	if (fd < 0)
+ 		return -errno;
+-	for (i = 0; i < 200; i++) {
++	do {
+ 		ssize_t n = read(fd, buffer, sizeof(buffer) - 1);
+ 
+ 		if (n > 0) {
+@@ -157,79 +205,182 @@
+ 				close(fd);
+ 				return 0;
+ 			}
++		} else {
++			pause_ms(10);
+ 		}
+-		nanosleep(&delay, NULL);
+-	}
++	} while (now_ns() < deadline);
+ 	close(fd);
+ 	return -ETIMEDOUT;
+ }
+ 
+-static int race_test(int flush)
++/*
++ * Wait until @inflight_target callbacks are parked, or sender @id has
++ * already returned (it can no longer park), or the budget ends.
++ * Returns 1 parked, 0 sender returned first, -ETIMEDOUT budget expired.
++ */
++static int wait_parked(int inflight_target, int id, int64_t deadline)
++{
++	do {
++		if (param_read("e81_inflight") >= inflight_target)
++			return 1;
++		if (done(id))
++			return param_read("e81_inflight") >= inflight_target;
++		pause_ms(10);
++	} while (now_ns() < deadline);
++	return -ETIMEDOUT;
++}
++
++static int multi_test(void)
+ {
+-	struct timespec delay = { .tv_nsec = 10000000 };
+ 	pthread_t tx[2], control;
+-	int count = flush ? 1 : 2;
+-	int before, release, i, status = 0;
+-
++	int started[2] = { 0, 0 }, control_started = 0;
++	int hits0, exits0, timeouts0, skipped0, release0, track0;
++	int parked0, parked1 = -1, concurrent = 0, arch_limit = 0;
++	int status = 0, i, inflight, closed = 0;
++	int64_t t0, hold_deadline, drain_deadline;
++
++	if (param_read("e81_inflight") != 0) {
++		dprintf(1, "E81X FAIL dirty_state inflight=%d\n",
++			param_read("e81_inflight"));
++		return 11;
++	}
+ 	packet_fd = open_bound();
+ 	if (packet_fd < 0)
+ 		return 10;
+-	before = param_read("e81_hits");
+-	release = param_read("e81_release");
+-	if (before < 0 || release < 0 || param_write("e81_enable", 1))
++	hits0 = param_read("e81_hits");
++	exits0 = param_read("e81_exits");
++	timeouts0 = param_read("e81_timeouts");
++	skipped0 = param_read("e81_skipped");
++	release0 = param_read("e81_release");
++	track0 = param_read("e81_track_errors");
++	if (hits0 < 0 || exits0 < 0 || timeouts0 < 0 || skipped0 < 0 ||
++	    release0 < 0 || track0 < 0) {
++		dprintf(1, "E81X FAIL params_missing hits=%d exits=%d timeouts=%d skipped=%d release=%d track=%d\n",
++			hits0, exits0, timeouts0, skipped0, release0, track0);
++		rt_dev_close(packet_fd);
+ 		return 11;
+-	for (i = 0; i < count; i++)
+-		if (pthread_create(&tx[i], NULL, sender, (void *)(long)i))
+-			return 12;
+-	for (i = 0; i < 500 && param_read("e81_hits") < before + count; i++)
+-		nanosleep(&delay, NULL);
+-	if (i == 500) {
+-		dprintf(1, "E81X INCONCLUSIVE barrier_hits=%d expected=%d\n",
+-			param_read("e81_hits"), before + count);
++	}
++	if (param_write("e81_enable", 1)) {
++		rt_dev_close(packet_fd);
++		return 11;
++	}
++
++	t0 = now_ns();
++	hold_deadline = t0 + HOLD_BUDGET_MS * NS_PER_MS;
++
++	/* Phase 1: first callback must park. */
++	if (pthread_create(&tx[0], NULL, sender, (void *)0L)) {
++		status = 12;
++		goto release;
++	}
++	started[0] = 1;
++	parked0 = wait_parked(1, 0, hold_deadline);
++	dprintf(1, "E81X phase1 parked=%d inflight=%d hits=%d t_ms=%lld\n",
++		parked0, param_read("e81_inflight"),
++		param_read("e81_hits") - hits0,
++		(long long)((now_ns() - t0) / NS_PER_MS));
++	if (parked0 != 1) {
++		dprintf(1, "E81X INCONCLUSIVE first_callback_not_parked sender0_done=%d result=%d\n",
++			done(0), sends[0]);
+ 		status = 13;
+ 		goto release;
+ 	}
+-	dprintf(1, "E81X observed_hits=%d mode=%s\n",
+-		param_read("e81_hits"), flush ? "flush" : "multi_close");
+-	if (pthread_create(&control, NULL, closer, (void *)(long)flush)) {
+-		status = 14;
++
++	/* Phase 2: second callback, started only after the first is held. */
++	if (pthread_create(&tx[1], NULL, sender, (void *)1L)) {
++		status = 12;
+ 		goto release;
+ 	}
+-	if (flush) {
+-		for (i = 0; i < 200 && !atomic_load_explicit(&control_done,
+-			memory_order_acquire); i++)
+-			nanosleep(&delay, NULL);
+-		if (i == 200)
+-			status = 15;
+-	} else if (wait_trace_event("cobalt_fd_close:")) {
+-		status = 16;
++	started[1] = 1;
++	parked1 = wait_parked(2, 1, hold_deadline);
++	dprintf(1, "E81X phase2 parked=%d inflight=%d hits=%d sender1_done=%d result=%d t_ms=%lld\n",
++		parked1, param_read("e81_inflight"),
++		param_read("e81_hits") - hits0, done(1), sends[1],
++		(long long)((now_ns() - t0) / NS_PER_MS));
++	if (parked1 == 1) {
++		concurrent = 1;
++	} else if (parked1 == 0 && sends[1] == -ENOBUFS) {
++		/* Second send never reached rt_stack_deliver(). */
++		arch_limit = 1;
++		dprintf(1, "E81X ARCH_LIMIT second_callback_blocked result=-ENOBUFS (see E81 xmit_error in dmesg)\n");
++	} else {
++		dprintf(1, "E81X FAIL phase2 unexpected parked=%d result=%d\n",
++			parked1, sends[1]);
++		status = 23;
++		goto release;
+ 	}
++
++	/* Phase 3 (concurrent only): close while every callback is held. */
++	if (concurrent) {
++		if (pthread_create(&control, NULL, closer, NULL)) {
++			status = 14;
++			goto release;
++		}
++		control_started = 1;
++		closed = 1;
++		if (wait_trace_event("cobalt_fd_close:", hold_deadline)) {
++			dprintf(1, "E81X INCONCLUSIVE kernel_close_not_observed\n");
++			status = 16;
++		}
++	}
++
+ release:
+-	if (param_write("e81_release", release + 1))
+-		status = 17;
+-	for (i = 0; i < count; i++)
+-		pthread_join(tx[i], NULL);
+-	if (status != 14 && status != 13)
++	/* Single release path, always taken; independent of hit count. */
++	if (param_write("e81_release", release0 + 1))
++		status = status ? status : 17;
++	dprintf(1, "E81X release_written t_ms=%lld\n",
++		(long long)((now_ns() - t0) / NS_PER_MS));
++	drain_deadline = now_ns() + DRAIN_BUDGET_MS * NS_PER_MS;
++	while ((inflight = param_read("e81_inflight")) > 0 &&
++	       now_ns() < drain_deadline)
++		pause_ms(10);
++	if (inflight != 0) {
++		/* Last resort before joins; joins would hang otherwise. */
++		param_write("e81_enable", 0);
++		dprintf(1, "E81X FAIL inflight_not_drained=%d\n", inflight);
++		status = status ? status : 24;
++	}
++	for (i = 0; i < 2; i++)
++		if (started[i])
++			pthread_join(tx[i], NULL);
++	if (control_started)
+ 		pthread_join(control, NULL);
+ 	param_write("e81_enable", 0);
+-	if (flush) {
+-		int ret = rt_dev_close(packet_fd);
+-		dprintf(1, "E81X close_after_flush result=%d\n", ret);
+-		if (ret && !status)
+-			status = 18;
+-	}
+-	if (wait_trace_event("action=4") && !status)
+-		status = 19;
+-	if (param_read("e81_track_errors") != 0 && !status)
+-		status = 20;
+-	for (i = 0; i < count; i++)
+-		if (sends[i] != 64 && !status)
++	if (!closed) {
++		close_result = rt_dev_close(packet_fd);
++		dprintf(1, "E81X close_after_release result=%d\n", close_result);
++	}
++	if (wait_trace_event("action=4", now_ns() + DRAIN_BUDGET_MS * NS_PER_MS)) {
++		dprintf(1, "E81X FAIL final_close_not_observed\n");
++		status = status ? status : 19;
++	}
++
++	{
++		int hits = param_read("e81_hits") - hits0;
++		int exits = param_read("e81_exits") - exits0;
++		int timeouts = param_read("e81_timeouts") - timeouts0;
++		int skipped = param_read("e81_skipped") - skipped0;
++		int track = param_read("e81_track_errors") - track0;
++
++		if (!status && (timeouts || skipped || exits != hits || track))
++			status = 20;
++		if (!status && sends[0] != 64)
+ 			status = 21;
+-	if ((control_result || atomic_load(&affinity_error)) && !status)
+-		status = 22;
+-	dprintf(1, "E81X race_exit mode=%s status=%d hits=%d track_errors=%d\n",
+-		flush ? "flush" : "multi_close", status,
+-		param_read("e81_hits"), param_read("e81_track_errors"));
++		if (!status && concurrent && sends[1] != 64)
++			status = 21;
++		if (!status && (close_result || atomic_load(&affinity_error)))
++			status = 22;
++		if (!status && arch_limit)
++			status = EXIT_ARCH_LIMIT;
++		dprintf(1, "E81X race_exit mode=multi status=%d verdict=%s hits=%d exits=%d timeouts=%d skipped=%d inflight=%d track_delta=%d send0=%d send1=%d close=%d\n",
++			status,
++			status == 0 ? "PASS" :
++			status == EXIT_ARCH_LIMIT ? "ARCH_LIMIT" :
++			status == 13 || status == 16 ? "INCONCLUSIVE" : "FAIL",
++			hits, exits, timeouts, skipped,
++			param_read("e81_inflight"), track, sends[0], sends[1],
++			close_result);
++	}
+ 	return status;
+ }
+ 
+@@ -238,9 +389,15 @@
+ 	char frame[64];
+ 	struct iovec iov = { .iov_base = frame, .iov_len = sizeof(frame) };
+ 	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+-	int fd = open_bound();
+-	int sent, peek, recv, queued, closed, errors;
++	int fd, sent, peek, recv, queued, closed, errors, before;
+ 
++	before = param_read("e81_track_errors");
++	if (before != 0) {
++		dprintf(1, "E81X ownership_precondition track_errors=%d\n",
++			before);
++		return 30;
++	}
++	fd = open_bound();
+ 	if (fd < 0)
+ 		return 30;
+ 	sent = send_frame(fd);
+@@ -259,10 +416,12 @@
+ {
+ 	if (argc != 2 || set_cpu(0))
+ 		return 1;
+-	if (!strcmp(argv[1], "flush"))
+-		return race_test(1);
++	if (!strcmp(argv[1], "flush")) {
++		dprintf(1, "E81X NOT_RUN mode=flush reason=rtdm_device_flush_fds_not_exported\n");
++		return EXIT_NOT_RUN;
++	}
+ 	if (!strcmp(argv[1], "multi"))
+-		return race_test(0);
++		return multi_test();
+ 	if (!strcmp(argv[1], "ownership"))
+ 		return ownership_test();
+ 	return 2;
+--- a/tests/init.c
++++ b/tests/init.c
+@@ -78,6 +78,56 @@
+ 	close(fd);
+ }
+ 
++/*
++ * E8.1.1 recovery: runs in-band after every E81 child, whatever its exit
++ * reason (including a signal), so a killed test cannot leave the barrier
++ * armed for later callbacks. Releases parked callbacks and waits, bounded,
++ * for the kernel inflight counter to drain (kernel deadline is 2 s).
++ */
++static int e81_param(const char *name, int write_value, int value)
++{
++	char path[128], text[32];
++	int fd, n;
++
++	snprintf(path, sizeof(path), "/sys/module/rtpacket/parameters/%s", name);
++	fd = open(path, write_value ? O_WRONLY : O_RDONLY);
++	if (fd < 0)
++		return -errno;
++	if (write_value) {
++		n = snprintf(text, sizeof(text), "%d\n", value);
++		n = write(fd, text, n) == n ? 0 : -EIO;
++	} else {
++		n = read(fd, text, sizeof(text) - 1);
++		if (n > 0) {
++			text[n] = 0;
++			n = atoi(text);
++		} else {
++			n = -EIO;
++		}
++	}
++	close(fd);
++	return n;
++}
++
++static void e81_recover(const char *mode)
++{
++	struct timespec delay = { .tv_nsec = 10000000 };
++	int release = e81_param("e81_release", 0, 0);
++	int inflight, i;
++
++	e81_param("e81_enable", 1, 0);
++	if (release >= 0)
++		e81_param("e81_release", 1, release + 1);
++	for (i = 0; i < 300 && (inflight = e81_param("e81_inflight", 0, 0)) > 0; i++)
++		nanosleep(&delay, NULL);
++	dprintf(STDOUT_FILENO,
++		"E81 recover mode=%s enable=%d inflight=%d hits=%d exits=%d timeouts=%d skipped=%d track_errors=%d\n",
++		mode, e81_param("e81_enable", 0, 0), inflight,
++		e81_param("e81_hits", 0, 0), e81_param("e81_exits", 0, 0),
++		e81_param("e81_timeouts", 0, 0), e81_param("e81_skipped", 0, 0),
++		e81_param("e81_track_errors", 0, 0));
++}
++
+ int main(void)
+ {
+ 	static const char *modules[][2] = {
+@@ -141,8 +191,9 @@
+ 	}
+ 	if (access("/tests/e81-barrier-close", X_OK) == 0) {
+ 		int status = 0x7f00;
++		/* flush is NOT-RUN in E8.1.1: hook removed (unexported symbol). */
+ 		static const char *extended_modes[] = {
+-			"multi", "flush", "ownership",
++			"multi", "ownership",
+ 		};
+ 		size_t mode;
+ 
+@@ -153,6 +204,7 @@
+ 		}
+ 		if (child > 0 && waitpid(child, &status, 0) == child)
+ 			dprintf(STDOUT_FILENO, "E81 child_status=0x%x\n", status);
++		e81_recover("single");
+ 		if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+ 		    access("/tests/e81-extended", X_OK) == 0) {
+ 			for (mode = 0; mode < sizeof(extended_modes) /
+@@ -168,10 +220,15 @@
+ 				dprintf(STDOUT_FILENO,
+ 					"E81 extended mode=%s child_status=0x%x\n",
+ 					extended_modes[mode], status);
+-				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
++				e81_recover(extended_modes[mode]);
++				/* 40 = ARCH_LIMIT: reported, not PASS; continue. */
++				if (!WIFEXITED(status) ||
++				    (WEXITSTATUS(status) != 0 &&
++				     WEXITSTATUS(status) != 40))
+ 					break;
+ 			}
+ 		}
++		dprintf(STDOUT_FILENO, "E81 suite_done\n");
+ 		for (;;)
+ 			pause();
+ 	}
+--- a/tests/model/e811-sync-model.c
++++ b/tests/model/e811-sync-model.c
+@@ -0,0 +1,226 @@
++/*
++ * E8.1.1 host-side model of the multi-callback barrier protocol.
++ * Not a kernel test: it models the decision logic only.
++ *
++ * Time scale: 1 guest second = 10 ms here.
++ *   watchdog 4 s -> 40 ms, old kernel deadline 15 s -> 150 ms,
++ *   old controller 500 x 10 ms -> 500 x 0.1 ms (+ per-iteration overhead),
++ *   new kernel deadline 2 s -> 20 ms, new hold budget 1.5 s -> 15 ms,
++ *   drain budget 3 s -> 30 ms.
++ *
++ * dev_pool models rtlo's rtskb compensation pool (rt_alloc_etherdev(0, 1)):
++ * rtdev_xmit() takes one token, the RX rtskb_acquire() in rt_packet_rcv()
++ * (after the barrier) gives it back.
++ *
++ * Build: gcc -O2 -Wall -Wextra -pthread e811-sync-model.c
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++#define MS 1000000LL
++#define WATCHDOG_NS (40 * MS)
++
++static atomic_int dev_pool, enable, release_seq, hits, inflight, exits,
++	timeouts, watchdog;
++static int spin_mode;
++static int64_t kernel_deadline_ns;
++static atomic_int sender_done[2];
++static int sends[2];
++
++static int64_t now(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void nap(int64_t ns)
++{
++	struct timespec ts = { ns / 1000000000LL, ns % 1000000000LL };
++
++	nanosleep(&ts, NULL);
++}
++
++static void barrier(void)
++{
++	int seq = atomic_load(&release_seq);
++	int64_t start = now(), deadline = start + kernel_deadline_ns;
++	int released;
++
++	atomic_fetch_add(&hits, 1);
++	atomic_fetch_add(&inflight, 1);
++	while (atomic_load(&enable) && atomic_load(&release_seq) == seq &&
++	       now() < deadline) {
++		if (spin_mode) {
++			/* cpu_relax(): primary mode never left. */
++			if (now() - start > WATCHDOG_NS)
++				atomic_store(&watchdog, 1);
++		} else {
++			nap(MS / 10); /* rtdm_task_sleep(): CPU back to Linux. */
++		}
++	}
++	released = atomic_load(&release_seq) != seq || !atomic_load(&enable);
++	if (!released)
++		atomic_fetch_add(&timeouts, 1);
++	atomic_fetch_sub(&inflight, 1);
++	atomic_fetch_add(&exits, 1);
++}
++
++static void *sender(void *arg)
++{
++	int id = (int)(intptr_t)arg;
++
++	if (atomic_fetch_sub(&dev_pool, 1) <= 0) {
++		atomic_fetch_add(&dev_pool, 1);
++		sends[id] = -ENOBUFS;		/* rtdev_xmit acquire failed */
++	} else {
++		barrier();
++		atomic_fetch_add(&dev_pool, 1);	/* RX acquire compensates */
++		sends[id] = 64;
++	}
++	atomic_store(&sender_done[id], 1);
++	return NULL;
++}
++
++struct result {
++	const char *verdict;
++	int64_t hold_ms_x10;	/* release time in guest-seconds x 10 */
++	int timeouts, watchdog, drained;
++};
++
++static void reset(int pool, int spin, int64_t kdeadline)
++{
++	atomic_store(&dev_pool, pool);
++	atomic_store(&enable, 1);
++	atomic_store(&hits, 0);
++	atomic_store(&inflight, 0);
++	atomic_store(&exits, 0);
++	atomic_store(&timeouts, 0);
++	atomic_store(&watchdog, 0);
++	atomic_store(&sender_done[0], 0);
++	atomic_store(&sender_done[1], 0);
++	sends[0] = sends[1] = 0;
++	spin_mode = spin;
++	kernel_deadline_ns = kdeadline;
++}
++
++/* Old e81-extended.c: both senders at once, 500 polls for a fixed count. */
++static struct result old_controller(int pool)
++{
++	pthread_t tx[2];
++	int64_t t0 = now();
++	struct result r = { 0 };
++	int i;
++
++	reset(pool, 1, 150 * MS);
++	for (i = 0; i < 2; i++)
++		pthread_create(&tx[i], NULL, sender, (void *)(intptr_t)i);
++	/* 10 ms nominal + ~3.4 ms TCG/sysfs/mode-switch overhead, scaled. */
++	for (i = 0; i < 500 && atomic_load(&hits) < 2; i++)
++		nap(134 * MS / 1000);
++	r.verdict = i == 500 ? "INCONCLUSIVE" : "HITS_OK";
++	r.hold_ms_x10 = (now() - t0) / MS;
++	atomic_fetch_add(&release_seq, 1);
++	for (i = 0; i < 2; i++)
++		pthread_join(tx[i], NULL);
++	r.timeouts = atomic_load(&timeouts);
++	r.watchdog = atomic_load(&watchdog);
++	r.drained = atomic_load(&inflight) == 0;
++	return r;
++}
++
++static int wait_parked(int target, int id, int64_t deadline)
++{
++	do {
++		if (atomic_load(&inflight) >= target)
++			return 1;
++		if (atomic_load(&sender_done[id]))
++			return atomic_load(&inflight) >= target;
++		nap(MS / 10);
++	} while (now() < deadline);
++	return -ETIMEDOUT;
++}
++
++/* New e81-extended.c logic; stall_ms models a starved controller. */
++static struct result new_controller(int pool, int64_t stall_ns)
++{
++	pthread_t tx[2];
++	int started[2] = { 0, 0 }, i, p0, p1;
++	int64_t t0 = now(), hold = t0 + 15 * MS, drain;
++	struct result r = { 0 };
++
++	reset(pool, 0, 20 * MS);
++	pthread_create(&tx[0], NULL, sender, (void *)0);
++	started[0] = 1;
++	p0 = wait_parked(1, 0, hold);
++	if (p0 != 1) {
++		r.verdict = "INCONCLUSIVE";
++		goto release;
++	}
++	pthread_create(&tx[1], NULL, sender, (void *)1);
++	started[1] = 1;
++	p1 = wait_parked(2, 1, hold);
++	if (p1 == 1)
++		r.verdict = "PASS_CANDIDATE";
++	else if (p1 == 0 && sends[1] == -ENOBUFS)
++		r.verdict = "ARCH_LIMIT";
++	else
++		r.verdict = "FAIL";
++	nap(stall_ns);
++release:
++	r.hold_ms_x10 = (now() - t0) / MS;
++	atomic_fetch_add(&release_seq, 1);
++	drain = now() + 30 * MS;
++	while (atomic_load(&inflight) > 0 && now() < drain)
++		nap(MS / 10);
++	if (atomic_load(&inflight))
++		atomic_store(&enable, 0);
++	for (i = 0; i < 2; i++)
++		if (started[i])
++			pthread_join(tx[i], NULL);
++	atomic_store(&enable, 0);
++	r.timeouts = atomic_load(&timeouts);
++	r.watchdog = atomic_load(&watchdog);
++	r.drained = atomic_load(&inflight) == 0;
++	if (r.timeouts && strcmp(r.verdict, "INCONCLUSIVE"))
++		r.verdict = "FAIL(kernel TIMEOUT)";
++	return r;
++}
++
++static int check(const char *name, struct result r, const char *want_verdict,
++		 int want_watchdog)
++{
++	int ok = !strcmp(r.verdict, want_verdict) &&
++		 r.watchdog == want_watchdog && r.drained;
++
++	printf("%-44s verdict=%-20s hold=%3lld.%llds timeouts=%d watchdog=%d drained=%d send0=%d send1=%d  %s\n",
++	       name, r.verdict, (long long)(r.hold_ms_x10 / 10),
++	       (long long)(r.hold_ms_x10 % 10), r.timeouts, r.watchdog,
++	       r.drained, sends[0], sends[1], ok ? "OK" : "MISMATCH");
++	return ok ? 0 : 1;
++}
++
++int main(void)
++{
++	int bad = 0;
++
++	bad |= check("old: dev_pool=1 (observed failure)",
++		     old_controller(1), "INCONCLUSIVE", 1);
++	bad |= check("new: dev_pool=1",
++		     new_controller(1, 0), "ARCH_LIMIT", 0);
++	bad |= check("new: dev_pool=2 (hypothetical concurrency)",
++		     new_controller(2, 0), "PASS_CANDIDATE", 0);
++	bad |= check("new: dev_pool=0 (first send fails)",
++		     new_controller(0, 0), "INCONCLUSIVE", 0);
++	bad |= check("new: dev_pool=1, controller starved 3 s",
++		     new_controller(1, 30 * MS), "FAIL(kernel TIMEOUT)", 0);
++	printf("model_result=%s\n", bad ? "FAIL" : "PASS");
++	return bad;
++}

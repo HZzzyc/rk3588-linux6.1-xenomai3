@@ -1,0 +1,14 @@
+[Unit]
+Description=DebugFS mount for Xenomai/Cobalt diagnostics
+DefaultDependencies=no
+Before=sysinit.target local-fs.target
+ConditionPathExists=/sys/kernel/debug
+
+[Mount]
+What=debugfs
+Where=/sys/kernel/debug
+Type=debugfs
+Options=mode=755
+
+[Install]
+WantedBy=sysinit.target

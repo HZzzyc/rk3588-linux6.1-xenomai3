@@ -1,0 +1,71 @@
+--- a/tests/init.c
++++ b/tests/init.c
+@@ -149,12 +149,16 @@
+ 		perror("fork rtdm-close-test");
+ 	else {
+ 		int status;
++		pid_t waited;
+ 		nanosleep(&delay, NULL);
+-		if (waitpid(child, &status, WNOHANG) == 0)
++		waited = waitpid(child, &status, WNOHANG);
++		if (waited == 0) {
+ 			write(STDOUT_FILENO, "E6 child status: still running (recv may be blocked)\n",
+ 			      strlen("E6 child status: still running (recv may be blocked)\n"));
+-		else {
+-			dprintf(STDOUT_FILENO, "E6 child status: exited status=0x%x\n", status);
++			waited = waitpid(child, &status, 0);
++		}
++		if (waited == child) {
++			dprintf(STDOUT_FILENO, "E8 close suite status=0x%x\n", status);
+ 			if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+ 				child = fork();
+ 				if (child == 0) {
+@@ -163,11 +167,17 @@
+ 					_exit(127);
+ 				}
+ 				if (child > 0) {
+-					waitpid(child, &status, 0);
+-					dprintf(STDOUT_FILENO,
+-						"E7 regression child status=0x%x\n", status);
++					if (waitpid(child, &status, 0) == child)
++						dprintf(STDOUT_FILENO,
++							"E8 regression child status=0x%x\n", status);
++					else
++						perror("waitpid rtdm-packet-regression");
++				} else {
++					perror("fork rtdm-packet-regression");
+ 				}
+ 			}
++		} else {
++			perror("waitpid rtdm-close-test");
+ 		}
+ 	}
+ 	for (;;)
+--- a/build/make-initramfs.sh
++++ b/build/make-initramfs.sh
+@@ -12,6 +12,9 @@
+ xeno_dest="$sdk/xenomai-materials/build/stage16-a1/dest/usr/xenomai"
+ stage=${E6_STAGING:-$base/staging}
+ archive=${E6_INITRAMFS:-$base/rootfs/e6-initramfs.cpio.gz}
++sha_output=${E6_SHA256_OUTPUT:-$base/audit/initramfs-sha256.txt}
++cpio_log=${E6_CPIO_LOG:-$base/logs/06-cpio.log}
++artifacts_log=${E6_ARTIFACTS_LOG:-$base/logs/07-initramfs-artifacts.log}
+ modroot="$stage/lib/modules/$(cat "$base/config/kernel.release")"
+ 
+ test ! -e "$tree" || { echo "refusing to overwrite $tree" >&2; exit 1; }
+@@ -79,12 +82,12 @@
+ 
+ (
+   cd "$tree"
+-  find . -print0 | cpio --null --create --format=newc --owner=0:0 2> "$base/logs/06-cpio.log" |
++  find . -print0 | cpio --null --create --format=newc --owner=0:0 2> "$cpio_log" |
+     gzip -1 > "$archive"
+ )
+ file "$tree/tests/rtdm-close-test" "$archive" \
+-  > "$base/logs/07-initramfs-artifacts.log"
++  > "$artifacts_log"
+ sha256sum "$tree/init" "$tree/tests/rtdm-close-test" \
+   "$tree/tests/rtdm-close-probe" \
+   "$tree/tests/rtdm-packet-regression" \
+-  "$archive" > "$base/audit/initramfs-sha256.txt"
++  "$archive" > "$sha_output"

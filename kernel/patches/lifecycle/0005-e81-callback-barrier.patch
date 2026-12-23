@@ -1,0 +1,116 @@
+--- a/drivers/xenomai/net/stack/packet/af_packet.c
++++ b/drivers/xenomai/net/stack/packet/af_packet.c
+@@ -25,12 +25,75 @@
+ #include <linux/module.h>
+ #include <linux/sched.h>
+ #include <linux/err.h>
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++#include <linux/ktime.h>
++#include <linux/moduleparam.h>
++#endif
+ 
+ #include <rtnet_iovec.h>
+ #include <rtnet_socket.h>
+ #include <stack_mgr.h>
+ 
+ MODULE_LICENSE("GPL");
++MODULE_INFO(e81_source, "stage18-e8.1");
++
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++static bool e81_enable;
++static unsigned int e81_release;
++static atomic_t e81_hits = ATOMIC_INIT(0);
++
++module_param_named(e81_enable, e81_enable, bool, 0600);
++module_param_named(e81_release, e81_release, uint, 0600);
++
++static int e81_hits_get(char *buffer, const struct kernel_param *param)
++{
++	return scnprintf(buffer, PAGE_SIZE, "%d\n", atomic_read(&e81_hits));
++}
++
++static const struct kernel_param_ops e81_hits_ops = {
++	.get = e81_hits_get,
++};
++module_param_cb(e81_hits, &e81_hits_ops, NULL, 0400);
++
++static void e81_callback_barrier(struct rtsocket *sock)
++{
++	u64 deadline;
++	unsigned int release;
++	int hit;
++	const char *reason;
++
++	if (!READ_ONCE(e81_enable))
++		return;
++
++	/* dispatch has already locked this FD and dropped rt_packets_lock. */
++	release = READ_ONCE(e81_release);
++	deadline = ktime_get_mono_fast_ns() + 15000000000ULL;
++	hit = atomic_inc_return(&e81_hits);
++	pr_info("E81 barrier_hit=%d fd=%d release=%u\n", hit,
++		rtdm_fd_ufd(rt_socket_fd(sock)), release);
++	while (READ_ONCE(e81_enable) &&
++	       READ_ONCE(e81_release) == release) {
++		if (ktime_get_mono_fast_ns() >= deadline) {
++			break;
++		}
++		cpu_relax();
++	}
++	if (!READ_ONCE(e81_enable))
++		reason = "DISABLED";
++	else if (READ_ONCE(e81_release) != release)
++		reason = "RELEASED";
++	else
++		reason = "TIMEOUT";
++	if (reason[0] == 'T')
++		pr_err("E81 barrier_exit=%d reason=%s seq=%u\n", hit,
++		       reason, READ_ONCE(e81_release));
++	else
++		pr_info("E81 barrier_exit=%d reason=%s seq=%u\n", hit,
++			reason, READ_ONCE(e81_release));
++}
++#else
++static inline void e81_callback_barrier(struct rtsocket *sock) { }
++#endif
+ 
+ /***
+  *  rt_packet_rcv
+@@ -46,9 +109,15 @@
+ 
+ 	trace_cobalt_rtnet_socket(rt_socket_fd(sock),
+ 				  rtdm_fd_ufd(rt_socket_fd(sock)), 7, 0);
++	e81_callback_barrier(sock);
+ 
+-	if (unlikely((ifindex != 0) && (ifindex != skb->rtdev->ifindex)))
++	if (unlikely((ifindex != 0) && (ifindex != skb->rtdev->ifindex))) {
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++		pr_info("E81 callback_exit fd=%d reason=IFINDEX\n",
++			rtdm_fd_ufd(rt_socket_fd(sock)));
++#endif
+ 		return -EUNATCH;
++	}
+ 
+ #ifdef CONFIG_XENO_DRIVERS_NET_ETH_P_ALL
+ 	if (pt->type == htons(ETH_P_ALL)) {
+@@ -83,6 +152,10 @@
+ 		callback_func(rt_socket_fd(sock), callback_arg);
+ 
+ out:
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++	pr_info("E81 callback_exit fd=%d\n",
++		rtdm_fd_ufd(rt_socket_fd(sock)));
++#endif
+ 	return 0;
+ }
+ 
+@@ -95,6 +168,9 @@
+ 	if (rtdm_fd_lock(fd) < 0)
+ 		return false;
+ 	trace_cobalt_rtnet_socket(fd, rtdm_fd_ufd(fd), 6, 0);
++#ifdef CONFIG_XENO_DRIVERS_NET_RTPACKET_E81_TEST
++	pr_info("E81 fd_ref_held fd=%d\n", rtdm_fd_ufd(fd));
++#endif
+ 
+ 	return true;
+ }
